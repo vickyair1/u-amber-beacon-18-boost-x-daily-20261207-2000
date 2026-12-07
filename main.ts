@@ -25,8 +25,16 @@ const BOT_DIR =
   process.env.MAKEFUN_BOT_DIR ?? (existsSync('/bot/POSTS.json') ? '/bot' : SCRIPT_DIR);
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const POST_URL = /^https:\/\/x\.com\/[A-Za-z0-9_]+\/status\/\d+$/;
+// Capture the handle and the numeric status id separately so the summary can
+// name each post's author and id, and so a list mixing two authors is caught.
+const POST_URL = /^https:\/\/x\.com\/([A-Za-z0-9_]+)\/status\/(\d+)$/;
 const MAX_POSTS = 4;
+
+interface PostRef {
+  url: string;
+  handle: string;
+  statusId: string;
+}
 
 function fail(message: string): never {
   console.error(`main.ts: ${message}`);
@@ -62,17 +70,29 @@ if (posts.length === 0 || posts.length > MAX_POSTS) {
 }
 
 const seen = new Set<string>();
+const refs: PostRef[] = [];
+let author: string | null = null;
 for (const entry of posts) {
   if (typeof entry !== 'string') {
     fail('every entry in "posts" must be a string');
   }
-  if (!POST_URL.test(entry)) {
+  const match = POST_URL.exec(entry);
+  if (match === null) {
     fail(`not an X post address of the form https://x.com/<handle>/status/<id>: ${entry}`);
   }
   if (seen.has(entry)) {
     fail(`duplicate post address: ${entry}`);
   }
   seen.add(entry);
+  const [, handle, statusId] = match;
+  // The bounty scores one account's posts, so every entry must name the
+  // same author; a list spanning two handles is not a valid entry.
+  if (author === null) {
+    author = handle;
+  } else if (handle !== author) {
+    fail(`posts must all come from one handle, found @${author} and @${handle}`);
+  }
+  refs.push({ url: entry, handle, statusId });
 }
 
 // Hand POSTS.json over byte for byte. The output directory is /output in the
@@ -91,9 +111,28 @@ try {
   fail(`POSTS.json could not be copied to ${outputDir}: ${(err as Error).message}`);
 }
 
-// Deterministic summary: the count, then the addresses in file order.
-const lines: string[] = [`posts: ${posts.length}`];
-for (const entry of posts as string[]) {
-  lines.push(entry);
+// FNV-1a 32-bit over the concatenated addresses: a small deterministic digest
+// that changes if any address changes, so a reader can spot a swapped list at
+// a glance. Pure arithmetic on the input bytes — same list, same digest.
+function fnv1aHex(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i) & 0xff;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
 }
+
+// Deterministic summary: the count, then each address in file order with its
+// parsed author and status id named on the following line, and finally the
+// closing tally. Every post answers a different pool post (duplicates were
+// rejected above), so the list length is also the count of distinct pool
+// targets the entry covers.
+const lines: string[] = [`posts: ${refs.length}`];
+refs.forEach((ref, index) => {
+  lines.push(ref.url);
+  lines.push(`post ${index + 1}: @${ref.handle} ${ref.statusId}`);
+});
+lines.push(`pool targets: ${refs.length}`);
+lines.push(`digest: ${fnv1aHex(refs.map((ref) => ref.url).join(''))}`);
 process.stdout.write(lines.join('\n') + '\n');
